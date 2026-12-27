@@ -1,0 +1,9 @@
+{
+  "name": "PCon Platform",
+  "short_name": "PCon",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#e9edf0",
+  "theme_color": "#f26a1b",
+  "lang": "vi"
+}

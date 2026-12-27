@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import fastifyStatic from "@fastify/static";
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z, ZodError } from "zod";
 import { createSession, hashPassword, hashToken, newToken, userForToken, verifyPassword, type SessionUser } from "./auth.js";
@@ -58,8 +60,31 @@ const WORKS_SQL = `(select coalesce(json_agg(json_build_object('boqItemId', w.bo
   from log_works w where w.log_id = site_logs.id) as works`;
 const listSql = (name: string, r: Resource) => selectList(r) + (name === "logs" ? ", " + WORKS_SQL : "");
 
-export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstance {
+const API_PATH = /^\/(auth|t|me|health)(\/|$)/;
+
+export function buildApp(db: Db, opts: { logger?: boolean; webDir?: string } = {}): FastifyInstance {
   const app = Fastify({ logger: opts.logger ?? false });
+
+  app.addHook("onSend", async (req, reply) => {
+    reply.header("x-content-type-options", "nosniff");
+    reply.header("referrer-policy", "no-referrer");
+    reply.header("x-frame-options", "DENY");
+    // Company data must never sit in a shared or browser HTTP cache.
+    if (API_PATH.test(req.url)) reply.header("cache-control", "no-store");
+    else
+      reply.header(
+        "content-security-policy",
+        "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+      );
+  });
+
+  if (opts.webDir && existsSync(opts.webDir)) {
+    app.register(fastifyStatic, { root: opts.webDir });
+    app.setNotFoundHandler((req, reply) => {
+      if (req.method === "GET" && !API_PATH.test(req.url)) return reply.sendFile("index.html");
+      return reply.status(404).send({ error: "not_found" });
+    });
+  }
 
   app.setErrorHandler((err: unknown, _req, reply) => {
     if (err instanceof ZodError) return reply.status(400).send({ error: "invalid_input", issues: err.issues.map((i) => ({ path: i.path.join("."), message: i.message })) });
