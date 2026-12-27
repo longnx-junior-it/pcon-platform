@@ -1,0 +1,60 @@
+# PCon Platform
+
+Nền tảng quản lý công trường xây dựng cho nhiều công ty (multi-tenant), đi từ thiết kế đến nghiệm thu bàn giao. Repo này hiện chứa máy chủ API và cơ sở dữ liệu.
+
+## Mô hình nhiều công ty
+
+- Mỗi công ty khách hàng là một **tenant**. Một người dùng có thể thuộc nhiều công ty, mỗi nơi một vai trò: `owner`, `admin`, `engineer`, `supervisor`, `viewer`.
+- Mỗi công ty có nhiều **dự án**. Mỗi dự án có bảng khối lượng, tiến độ, nhật ký, nghiệm thu, tồn tại, yêu cầu làm rõ thiết kế và hồ sơ bàn giao.
+- Dữ liệu được tách ở tầng cơ sở dữ liệu bằng Row Level Security của PostgreSQL. Mọi bảng nghiệp vụ mang `tenant_id`; mỗi giao dịch chạy dưới role `pcon_app` với `app.tenant_id` đã đặt, nên một truy vấn quên lọc cũng không đọc được dữ liệu công ty khác. Xem `db/migrations/001_init.sql` và `withTenant` trong `src/db.ts`.
+
+## Chạy trên máy
+
+Cần Node 22 và Docker.
+
+```sh
+docker compose up -d db
+cp .env.example .env
+npm install
+DATABASE_URL=postgres://pcon:pcon@localhost:5432/pcon npm run dev
+```
+
+Máy chủ tự chạy migration khi khởi động và nghe ở cổng 3000.
+
+## Kiểm thử
+
+Kiểm thử chạy trên PostgreSQL thật và **xoá sạch schema `public`** của cơ sở dữ liệu được trỏ tới, nên hãy dùng một cơ sở dữ liệu riêng.
+
+```sh
+docker compose exec db createdb -U pcon pcon_test
+DATABASE_URL=postgres://pcon:pcon@localhost:5432/pcon_test npm test
+```
+
+## API
+
+Mọi yêu cầu trừ đăng ký và đăng nhập cần header `Authorization: Bearer <token>`.
+
+| Đường dẫn | Việc |
+| --- | --- |
+| `POST /auth/register` | Tạo tài khoản và công ty mới, người tạo là `owner` |
+| `POST /auth/login`, `POST /auth/logout`, `GET /me` | Phiên đăng nhập và danh sách công ty của tôi |
+| `POST /auth/accept-invite` | Thành viên được mời đặt mật khẩu |
+| `GET, POST /t/:slug/members`, `PATCH, DELETE /t/:slug/members/:userId` | Thành viên và vai trò trong công ty |
+| `GET /t/:slug/overview` | Tiến độ, giá trị và số cảnh báo của mọi dự án trong công ty |
+| `GET, POST /t/:slug/projects`, `GET, PUT, DELETE /t/:slug/projects/:pid` | Dự án |
+| `GET /t/:slug/projects/:pid/summary` | Tiến độ, dự báo ngày xong, giá trị nghiệm thu, cảnh báo |
+| `GET /t/:slug/projects/:pid/changes?since=` | Mọi thay đổi từ một thời điểm, gồm cả bản ghi đã xoá |
+| `GET /t/:slug/projects/:pid/:loại`, `PUT, DELETE .../:loại/:id` | Bản ghi của dự án |
+
+`:loại` là một trong `boq`, `tasks`, `logs`, `inspections`, `issues`, `rfis`, `handover`. Định nghĩa trường nằm ở `src/resources.ts`.
+
+`PUT` nhận `id` do phía client sinh (UUID) và là thao tác ghi đè an toàn khi gửi lại. Cùng với `changes`, đây là nền cho ứng dụng hiện trường chạy offline: lưu trên máy, gửi lại khi có mạng, rồi kéo thay đổi về.
+
+Quyền: `viewer` chỉ đọc; `engineer` và `supervisor` ghi dữ liệu dự án; `admin` quản lý dự án và thành viên; chỉ `owner` xoá dự án.
+
+## Chưa có
+
+- Giao diện web và ứng dụng hiện trường offline.
+- Các tính năng AI phía máy chủ (đọc nhật ký, bóc khối lượng, phân tích ảnh, soạn biên bản).
+- Gửi email mời: hiện API trả `inviteToken` cho quản trị viên.
+- Phân quyền theo từng dự án (bảng `project_members` đã có, API chưa dùng), giới hạn tần suất, lưu ảnh, tính phí theo gói.

@@ -1,0 +1,206 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import type { FastifyInstance } from "fastify";
+import { buildApp } from "../src/app.js";
+import { createPool, migrate, type Db } from "../src/db.js";
+
+const url = process.env.DATABASE_URL;
+if (!url) throw new Error("Set DATABASE_URL to an empty test database owned by a non-superuser role");
+
+let db: Db;
+let app: FastifyInstance;
+
+type Res = { status: number; body: any };
+async function call(method: string, path: string, token?: string, body?: unknown): Promise<Res> {
+  const r = await app.inject({ method: method as "GET", url: path, headers: token ? { authorization: "Bearer " + token } : {}, payload: body as object | undefined });
+  return { status: r.statusCode, body: r.body ? JSON.parse(r.body) : null };
+}
+
+async function register(company: string, mail: string) {
+  const r = await call("POST", "/auth/register", undefined, { email: mail, password: "mat-khau-dai-123", fullName: "Người " + company, companyName: company });
+  assert.equal(r.status, 201);
+  return { token: r.body.token as string, slug: r.body.tenants[0].slug as string };
+}
+
+const project = { name: "Nhà văn phòng 5 tầng", startDate: "2026-10-05", endDate: "2027-04-30" };
+let A: { token: string; slug: string };
+let B: { token: string; slug: string };
+let pidA: string;
+const boqId = randomUUID();
+
+before(async () => {
+  db = createPool(url);
+  await db.query("drop schema public cascade; create schema public;");
+  await migrate(db);
+  app = buildApp(db);
+  A = await register("Công ty Xây dựng An Phát", "a@example.com");
+  B = await register("Công ty Bình Minh", "b@example.com");
+  const p = await call("POST", `/t/${A.slug}/projects`, A.token, project);
+  assert.equal(p.status, 201);
+  pidA = p.body.id;
+});
+
+after(async () => {
+  await app.close();
+  await db.end();
+});
+
+test("the app connects as a role that Row Level Security applies to", async () => {
+  const r = await db.query<{ rolsuper: boolean; rolbypassrls: boolean }>("select rolsuper, rolbypassrls from pg_roles where rolname = 'pcon_app'");
+  assert.deepEqual(r.rows[0], { rolsuper: false, rolbypassrls: false });
+});
+
+test("registration creates a company with a readable slug and an owner", async () => {
+  assert.equal(A.slug, "cong-ty-xay-dung-an-phat");
+  const me = await call("GET", "/me", A.token);
+  assert.equal(me.body.tenants.length, 1);
+  assert.equal(me.body.tenants[0].role, "owner");
+});
+
+test("requests without a valid session are rejected", async () => {
+  assert.equal((await call("GET", "/me")).status, 401);
+  assert.equal((await call("GET", `/t/${A.slug}/projects`, "not-a-token")).status, 401);
+  const bad = await call("POST", "/auth/login", undefined, { email: "a@example.com", password: "sai-mat-khau" });
+  assert.equal(bad.status, 401);
+});
+
+test("a new project starts with the default handover checklist", async () => {
+  const r = await call("GET", `/t/${A.slug}/projects/${pidA}/handover`, A.token);
+  assert.equal(r.body.length, 9);
+});
+
+test("one company cannot see or reach another company's data", async () => {
+  // B is not a member of A: the tenant looks like it does not exist.
+  assert.equal((await call("GET", `/t/${A.slug}/projects`, B.token)).status, 404);
+  // B's own tenant has no projects, and A's project id is invisible through it.
+  assert.deepEqual((await call("GET", `/t/${B.slug}/projects`, B.token)).body, []);
+  assert.equal((await call("GET", `/t/${B.slug}/projects/${pidA}`, B.token)).status, 404);
+  assert.equal((await call("GET", `/t/${B.slug}/projects/${pidA}/summary`, B.token)).status, 404);
+  const item = { code: "X", name: "x", unit: "m", designQty: 1, unitPrice: 1 };
+  assert.equal((await call("PUT", `/t/${B.slug}/projects/${pidA}/boq/${randomUUID()}`, B.token, item)).status, 404);
+});
+
+test("a record id owned by one company cannot be overwritten from another", async () => {
+  const item = { code: "BT-M", name: "Bê tông móng M300", unit: "m³", designQty: 420, unitPrice: 1650000 };
+  assert.equal((await call("PUT", `/t/${A.slug}/projects/${pidA}/boq/${boqId}`, A.token, item)).status, 200);
+  const pB = await call("POST", `/t/${B.slug}/projects`, B.token, project);
+  const steal = await call("PUT", `/t/${B.slug}/projects/${pB.body.id}/boq/${boqId}`, B.token, { ...item, name: "đã bị sửa" });
+  assert.ok(steal.status === 403 || steal.status === 409, "got " + steal.status);
+  const mine = await call("GET", `/t/${A.slug}/projects/${pidA}/boq`, A.token);
+  assert.equal(mine.body[0].name, "Bê tông móng M300");
+});
+
+test("the database itself refuses cross-tenant rows, even if a route forgot to filter", async () => {
+  const tenants = await db.query<{ id: string; slug: string }>("select id, slug from tenants");
+  const idB = tenants.rows.find((t) => t.slug === B.slug)!.id;
+  const tx = await db.connect();
+  try {
+    await tx.query("begin");
+    await tx.query("set local role pcon_app");
+    await tx.query("select set_config('app.tenant_id', $1, true)", [idB]);
+    assert.equal((await tx.query("select 1 from projects where id = $1", [pidA])).rowCount, 0);
+    assert.equal((await tx.query("select 1 from boq_items")).rowCount, 0);
+    assert.equal((await tx.query("update projects set name = 'x' where id = $1", [pidA])).rowCount, 0);
+    assert.equal((await tx.query("select 1 from tenants")).rowCount, 1);
+    const idA = tenants.rows.find((t) => t.slug === A.slug)!.id;
+    await assert.rejects(tx.query("insert into issues (tenant_id, project_id, kind, title, severity) values ($1, $2, 'safety', 'x', 'high')", [idA, pidA]), /row-level security/);
+  } finally {
+    await tx.query("rollback");
+    tx.release();
+  }
+  const tx2 = await db.connect();
+  try {
+    await tx2.query("begin");
+    await tx2.query("set local role pcon_app");
+    assert.equal((await tx2.query("select 1 from projects")).rowCount, 0, "no tenant set means no rows");
+    await assert.rejects(tx2.query("select password_hash from users"), /permission denied/);
+    await tx2.query("rollback");
+    await tx2.query("begin");
+    await tx2.query("set local role pcon_app");
+    await assert.rejects(tx2.query("select 1 from sessions"), /permission denied/);
+  } finally {
+    await tx2.query("rollback");
+    tx2.release();
+  }
+});
+
+test("roles: invited viewer can read but not write, engineer can write but not manage", async () => {
+  const inv = await call("POST", `/t/${A.slug}/members`, A.token, { email: "viewer@example.com", fullName: "Chủ đầu tư", role: "viewer" });
+  assert.equal(inv.status, 201);
+  assert.ok(inv.body.inviteToken);
+  const acc = await call("POST", "/auth/accept-invite", undefined, { token: inv.body.inviteToken, password: "mat-khau-moi-456" });
+  assert.equal(acc.status, 200);
+  const viewer = acc.body.token as string;
+  assert.equal((await call("GET", `/t/${A.slug}/projects`, viewer)).status, 200);
+  const issue = { kind: "safety", title: "Thiếu lan can", location: "Tầng 3", severity: "high", status: "open", source: "manual", openedOn: "2026-12-24", note: "" };
+  assert.equal((await call("PUT", `/t/${A.slug}/projects/${pidA}/issues/${randomUUID()}`, viewer, issue)).status, 403);
+  // The invite token works once.
+  assert.equal((await call("POST", "/auth/accept-invite", undefined, { token: inv.body.inviteToken, password: "mat-khau-khac-789" })).status, 400);
+
+  const eng = await call("POST", `/t/${A.slug}/members`, A.token, { email: "ks@example.com", fullName: "Kỹ sư", role: "engineer" });
+  const engToken = (await call("POST", "/auth/accept-invite", undefined, { token: eng.body.inviteToken, password: "mat-khau-ky-su-1" })).body.token as string;
+  assert.equal((await call("PUT", `/t/${A.slug}/projects/${pidA}/issues/${randomUUID()}`, engToken, issue)).status, 200);
+  assert.equal((await call("POST", `/t/${A.slug}/projects`, engToken, project)).status, 403);
+  assert.equal((await call("POST", `/t/${A.slug}/members`, engToken, { email: "x@example.com", fullName: "X", role: "admin" })).status, 403);
+  // Nobody can demote or remove the owner through the members API.
+  const members = await call("GET", `/t/${A.slug}/members`, A.token);
+  const owner = members.body.find((m: any) => m.role === "owner");
+  assert.equal((await call("DELETE", `/t/${A.slug}/members/${owner.id}`, A.token)).status, 404);
+});
+
+test("site logs drive quantities, progress, forecast and alerts", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}`;
+  const slab = randomUUID();
+  await call("PUT", `${base}/boq/${slab}`, A.token, { code: "BT-S", name: "Bê tông dầm sàn", unit: "m³", designQty: 800, unitPrice: 1000000 });
+  const t = await call("PUT", `${base}/tasks/${randomUUID()}`, A.token, { name: "Dầm sàn", phase: "construction", startDate: "2026-11-01", endDate: "2026-12-11", boqItemId: slab, manualPct: 0 });
+  assert.equal(t.status, 200);
+  const logId = randomUUID();
+  const log = { logDate: "2026-11-20", rawText: "Đổ 200 khối sàn tầng 2", summary: "", weather: "Nắng", workers: 40, equipment: "", aiStatus: "done", works: [{ boqItemId: slab, qty: 200, location: "Sàn tầng 2", source: "ai" }] };
+  assert.equal((await call("PUT", `${base}/logs/${logId}`, A.token, log)).status, 200);
+  // Replaying the same PUT (an offline client retrying) must not double the quantity.
+  const again = await call("PUT", `${base}/logs/${logId}`, A.token, log);
+  assert.equal(again.body.works.length, 1);
+  await call("PUT", `${base}/inspections/${randomUUID()}`, A.token, { title: "Nghiệm thu sàn tầng 2", boqItemId: slab, qty: 120, location: "Tầng 2", inspDate: "2026-11-25", status: "passed", checklist: [{ text: "Đúng bản vẽ", ok: true }], minutes: "" });
+
+  const s = (await call("GET", `${base}/summary?today=2026-11-21`, A.token)).body;
+  const item = s.boq.find((b: any) => b.code === "BT-S");
+  assert.equal(item.doneQty, 200);
+  assert.equal(item.acceptedQty, 120);
+  const task = s.tasks[0];
+  assert.equal(task.actual, 0.25);
+  assert.equal(task.planned, 0.5);
+  // 200 m³ in 20 days is 10 a day, so the remaining 600 take 60 days: 20 January, 40 days late.
+  assert.equal(task.forecastEnd, "2027-01-20");
+  assert.equal(task.lateDays, 40);
+  assert.equal(s.money.acceptedValue, 120_000_000);
+  assert.equal(s.money.unbilledValue, 80_000_000);
+  assert.ok(s.alerts.some((a: any) => a.kind === "schedule" && a.severity === "high"));
+
+  const overview = (await call("GET", `/t/${A.slug}/overview?today=2026-11-21`, A.token)).body;
+  assert.equal(overview.length, 1);
+  assert.equal(overview[0].progress.actual, 0.25);
+});
+
+test("the change feed returns edits and deletions since a point in time", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}`;
+  const first = (await call("GET", `${base}/changes`, A.token)).body;
+  assert.ok(first.changes.boq.length >= 2);
+  const id = randomUUID();
+  const rfi = { title: "Cao độ đáy dầm D3", question: "KC-12 và KT-07 lệch 50 mm", answer: "", status: "open", openedOn: "2026-12-22" };
+  await call("PUT", `${base}/rfis/${id}`, A.token, rfi);
+  assert.equal((await call("DELETE", `${base}/rfis/${id}`, A.token)).status, 204);
+  const next = (await call("GET", `${base}/changes?since=${encodeURIComponent(first.serverTime)}`, A.token)).body;
+  assert.equal(next.changes.boq.length, 0);
+  assert.equal(next.changes.rfis.length, 1);
+  assert.ok(next.changes.rfis[0].deletedAt);
+  assert.equal((await call("GET", `${base}/rfis`, A.token)).body.length, 0);
+});
+
+test("invalid input is rejected with a 400", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}`;
+  assert.equal((await call("PUT", `${base}/boq/${randomUUID()}`, A.token, { code: "Y", name: "y", unit: "m", designQty: -5, unitPrice: 1 })).status, 400);
+  assert.equal((await call("PUT", `${base}/boq/not-a-uuid`, A.token, {})).status, 400);
+  assert.equal((await call("POST", `/t/${A.slug}/projects`, A.token, { ...project, endDate: "2020-01-01" })).status, 400);
+  assert.equal((await call("POST", "/auth/register", undefined, { email: "a@example.com", password: "mat-khau-dai-123", fullName: "x", companyName: "y" })).status, 409);
+});

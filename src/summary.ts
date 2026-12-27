@@ -1,0 +1,115 @@
+import type { Tx } from "./db.js";
+
+const DAY = 86_400_000;
+const dayNum = (iso: string) => Math.round(Date.parse(iso + "T00:00:00Z") / DAY);
+const addDays = (iso: string, n: number) => new Date(Date.parse(iso + "T00:00:00Z") + n * DAY).toISOString().slice(0, 10);
+const clamp = (x: number) => Math.max(0, Math.min(1, x));
+
+export type Alert = { severity: "high" | "medium" | "low"; kind: string; title: string; detail: string };
+
+/**
+ * Progress, forecast, money and alerts for one project, derived from site
+ * logs and inspections. Runs inside a tenant transaction.
+ */
+export async function projectSummary(tx: Tx, projectId: string, today: string) {
+  const boq = (
+    await tx.query<{ id: string; code: string; name: string; unit: string; design: number; price: number; done: number; accepted: number }>(
+      `select b.id, b.code, b.name, b.unit, b.design_qty as design, b.unit_price as price,
+              coalesce((select sum(w.qty) from log_works w join site_logs l on l.id = w.log_id
+                        where w.boq_item_id = b.id and l.deleted_at is null), 0) as done,
+              coalesce((select sum(i.qty) from inspections i
+                        where i.boq_item_id = b.id and i.status = 'passed' and i.deleted_at is null), 0) as accepted
+       from boq_items b where b.project_id = $1 and b.deleted_at is null order by b.code`,
+      [projectId],
+    )
+  ).rows;
+  const byId = new Map(boq.map((b) => [b.id, b]));
+  const tasks = (
+    await tx.query<{ id: string; name: string; start: string; end: string; boq: string | null; pct: number }>(
+      `select id, name, start_date as start, end_date as "end", boq_item_id as boq, manual_pct as pct
+       from tasks where project_id = $1 and deleted_at is null order by start_date`,
+      [projectId],
+    )
+  ).rows;
+
+  const alerts: Alert[] = [];
+  let weight = 0;
+  let actual = 0;
+  let planned = 0;
+  const taskRows = tasks.map((t) => {
+    const b = t.boq ? byId.get(t.boq) : undefined;
+    const span = Math.max(1, dayNum(t.end) - dayNum(t.start));
+    const elapsed = dayNum(today) - dayNum(t.start);
+    const plan = clamp(elapsed / span);
+    const act = b && b.design > 0 ? clamp(b.done / b.design) : clamp(t.pct / 100);
+    const w = b ? b.design * b.price : 0;
+    weight += w;
+    actual += w * act;
+    planned += w * plan;
+    let forecastEnd: string | null = null;
+    let lateDays = 0;
+    if (b && b.done > 0 && b.done < b.design) {
+      const rate = b.done / Math.max(1, elapsed);
+      forecastEnd = addDays(today, Math.ceil((b.design - b.done) / rate));
+      lateDays = Math.max(0, dayNum(forecastEnd) - dayNum(t.end));
+    }
+    if (plan - act > 0.05 && elapsed > 0) {
+      alerts.push({
+        severity: plan - act > 0.15 ? "high" : "medium",
+        kind: "schedule",
+        title: `${t.name} chậm ${Math.round((plan - act) * 100)} điểm phần trăm so với kế hoạch`,
+        detail: lateDays > 0 ? `Theo năng suất thực tế, dự kiến xong ${forecastEnd}, trễ ${lateDays} ngày.` : "Cần cập nhật khối lượng hoặc bổ sung nguồn lực.",
+      });
+    }
+    return { id: t.id, name: t.name, planned: plan, actual: act, forecastEnd, lateDays };
+  });
+
+  let contractValue = 0;
+  let doneValue = 0;
+  let acceptedValue = 0;
+  for (const b of boq) {
+    contractValue += b.design * b.price;
+    doneValue += Math.min(b.done, b.design) * b.price;
+    acceptedValue += b.accepted * b.price;
+    if (b.design > 0 && b.done > b.design * 1.03) {
+      alerts.push({
+        severity: "medium",
+        kind: "overrun",
+        title: `${b.name} vượt khối lượng thiết kế ${((b.done / b.design - 1) * 100).toFixed(1)}%`,
+        detail: `Đã ghi ${b.done} ${b.unit}, thiết kế ${b.design} ${b.unit}.`,
+      });
+    }
+  }
+
+  const openIssues = (
+    await tx.query<{ title: string; severity: string; kind: string; location: string }>(
+      "select title, severity, kind, location from issues where project_id = $1 and status = 'open' and deleted_at is null",
+      [projectId],
+    )
+  ).rows;
+  for (const i of openIssues) {
+    if (i.severity === "high") alerts.push({ severity: "high", kind: i.kind, title: i.title, detail: i.location });
+  }
+  const waiting = (
+    await tx.query<{ title: string; insp_date: string }>(
+      "select title, insp_date from inspections where project_id = $1 and status = 'pending' and deleted_at is null",
+      [projectId],
+    )
+  ).rows;
+  for (const i of waiting) {
+    const days = dayNum(today) - dayNum(i.insp_date);
+    if (days >= 2) alerts.push({ severity: "medium", kind: "inspection", title: `${i.title} đã chờ ${days} ngày`, detail: "Công việc sau bị giữ lại cho đến khi nghiệm thu." });
+  }
+  const rank = { high: 0, medium: 1, low: 2 };
+  alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
+
+  return {
+    today,
+    progress: { actual: weight ? actual / weight : 0, planned: weight ? planned / weight : 0 },
+    money: { contractValue, doneValue, acceptedValue, unbilledValue: Math.max(0, doneValue - acceptedValue) },
+    counts: { openIssues: openIssues.length, pendingInspections: waiting.length },
+    boq: boq.map((b) => ({ id: b.id, code: b.code, name: b.name, unit: b.unit, designQty: b.design, doneQty: b.done, acceptedQty: b.accepted })),
+    tasks: taskRows,
+    alerts,
+  };
+}
