@@ -12,7 +12,9 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "migrate": "tsx src/migrate.ts",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts",
+    "ci": "bash scripts/ci.sh",
+    "prepare": "git config core.hooksPath .githooks || true"
   },
   "dependencies": {
     "fastify": "^5.12.10",

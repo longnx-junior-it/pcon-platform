@@ -38,14 +38,17 @@ DATABASE_URL=postgres://pcon:pcon@localhost:5432/pcon npm run dev
 
 Máy chủ tự chạy migration khi khởi động và nghe ở cổng 3000.
 
-## Kiểm thử
+## CI chạy tại máy
 
-Kiểm thử chạy trên PostgreSQL thật và **xoá sạch schema `public`** của cơ sở dữ liệu được trỏ tới, nên hãy dùng một cơ sở dữ liệu riêng.
+Repo không dùng CI trên cloud. Một lệnh chạy toàn bộ kiểm tra trên máy:
 
 ```sh
-docker compose exec db createdb -U pcon pcon_test
-DATABASE_URL=postgres://pcon:pcon@localhost:5432/pcon_test npm test
+npm run ci
 ```
+
+Lệnh này tự bật PostgreSQL bằng Docker, tạo cơ sở dữ liệu `pcon_test`, rồi chạy kiểm tra kiểu và toàn bộ kiểm thử trên PostgreSQL thật. Nếu đã có sẵn PostgreSQL, đặt `DATABASE_URL` trỏ tới một cơ sở dữ liệu có chữ `test` trong tên; kiểm thử **xoá sạch schema `public`** của cơ sở dữ liệu đó nên script từ chối tên khác.
+
+Sau `npm install`, git tự chạy lệnh này trước mỗi lần `git push` (hook ở `.githooks/pre-push`). Push sẽ bị chặn khi có bài kiểm thử hỏng.
 
 ## API
 
