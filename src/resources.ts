@@ -86,6 +86,19 @@ export const RESOURCES: Record<string, Resource> = {
       openedOn: f("opened_on", date),
     },
   },
+  risks: {
+    table: "risks",
+    fields: {
+      category: f("category", z.enum(["schedule", "cost", "quality", "safety", "legal", "other"])),
+      title: f("title", text().min(1)),
+      probability: f("probability", z.number().int().min(1).max(5)),
+      impact: f("impact", z.number().int().min(1).max(5)),
+      mitigation: f("mitigation", text(2000)),
+      ownerName: f("owner_name", text(200)),
+      status: f("status", z.enum(["open", "mitigating", "closed"])),
+      dueDate: f("due_date", date.nullable()),
+    },
+  },
   handover: {
     table: "handover_docs",
     fields: {

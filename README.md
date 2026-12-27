@@ -8,6 +8,23 @@ Nền tảng quản lý công trường xây dựng cho nhiều công ty (multi-
 - Mỗi công ty có nhiều **dự án**. Mỗi dự án có bảng khối lượng, tiến độ, nhật ký, nghiệm thu, tồn tại, yêu cầu làm rõ thiết kế và hồ sơ bàn giao.
 - Dữ liệu được tách ở tầng cơ sở dữ liệu bằng Row Level Security của PostgreSQL. Mọi bảng nghiệp vụ mang `tenant_id`; mỗi giao dịch chạy dưới role `pcon_app` với `app.tenant_id` đã đặt, nên một truy vấn quên lọc cũng không đọc được dữ liệu công ty khác. Xem `db/migrations/001_init.sql` và `withTenant` trong `src/db.ts`.
 
+## Linh động theo từng công ty, có hàng rào chung
+
+Mỗi công ty tự chỉnh (`GET, PUT /t/:slug/settings`, định nghĩa ở `src/settings.ts`):
+
+- Ngưỡng cảnh báo: chậm tiến độ, vượt khối lượng, số ngày chờ nghiệm thu, điểm rủi ro mức cao.
+- Vai trò nào được kết luận nghiệm thu.
+- Mẫu hồ sơ bàn giao và mẫu danh mục kiểm tra nghiệm thu.
+
+Những điều không công ty nào tắt được:
+
+- Ngưỡng chỉ chỉnh trong giới hạn của nền tảng, không đặt được về mức vô hiệu hoá cảnh báo.
+- Vai trò chỉ đọc không bao giờ được duyệt nghiệm thu, và luôn phải có ít nhất một vai trò duyệt.
+- Nghiệm thu đã đạt bị khoá: chỉ `admin` trở lên mới sửa, mở lại hay xoá, vì khối lượng thanh toán dựa vào đó.
+- Mọi thao tác ghi đều vào nhật ký (`GET /t/:slug/audit`, chỉ `admin` đọc); thay đổi cấu hình lưu cả giá trị trước và sau.
+
+Mỗi dự án có sổ rủi ro (`risks`: xác suất và tác động từ 1 đến 5, biện pháp, người phụ trách, hạn). Rủi ro mức cao tự vào cảnh báo của dự án và tổng quan công ty.
+
 ## Chạy trên máy
 
 Cần Node 22 và Docker.
@@ -46,7 +63,7 @@ Mọi yêu cầu trừ đăng ký và đăng nhập cần header `Authorization:
 | `GET /t/:slug/projects/:pid/changes?since=` | Mọi thay đổi từ một thời điểm, gồm cả bản ghi đã xoá |
 | `GET /t/:slug/projects/:pid/:loại`, `PUT, DELETE .../:loại/:id` | Bản ghi của dự án |
 
-`:loại` là một trong `boq`, `tasks`, `logs`, `inspections`, `issues`, `rfis`, `handover`. Định nghĩa trường nằm ở `src/resources.ts`.
+`:loại` là một trong `boq`, `tasks`, `logs`, `inspections`, `issues`, `rfis`, `risks`, `handover`. Định nghĩa trường nằm ở `src/resources.ts`.
 
 `PUT` nhận `id` do phía client sinh (UUID) và là thao tác ghi đè an toàn khi gửi lại. Cùng với `changes`, đây là nền cho ứng dụng hiện trường chạy offline: lưu trên máy, gửi lại khi có mạng, rồi kéo thay đổi về.
 

@@ -204,3 +204,93 @@ test("invalid input is rejected with a 400", async () => {
   assert.equal((await call("POST", `/t/${A.slug}/projects`, A.token, { ...project, endDate: "2020-01-01" })).status, 400);
   assert.equal((await call("POST", "/auth/register", undefined, { email: "a@example.com", password: "mat-khau-dai-123", fullName: "x", companyName: "y" })).status, 409);
 });
+
+async function invite(mail: string, role: string): Promise<string> {
+  const inv = await call("POST", `/t/${A.slug}/members`, A.token, { email: mail, fullName: mail, role });
+  assert.equal(inv.status, 201);
+  return (await call("POST", "/auth/accept-invite", undefined, { token: inv.body.inviteToken, password: "mat-khau-moi-456" })).body.token as string;
+}
+
+test("each company tunes its own settings, within the platform's limits", async () => {
+  const def = (await call("GET", `/t/${A.slug}/settings`, A.token)).body;
+  assert.equal(def.alerts.scheduleGapPct, 5);
+  assert.deepEqual(def.inspections.approverRoles, ["supervisor", "admin", "owner"]);
+
+  // Alerts can be loosened or tightened, but not switched off.
+  assert.equal((await call("PUT", `/t/${A.slug}/settings`, A.token, { alerts: { scheduleGapPct: 50 } })).status, 400);
+  assert.equal((await call("PUT", `/t/${A.slug}/settings`, A.token, { alerts: { inspectionWaitDays: 0 } })).status, 400);
+  // A read-only role can never be made an approver, and there must be at least one approver.
+  assert.equal((await call("PUT", `/t/${A.slug}/settings`, A.token, { inspections: { approverRoles: ["viewer"] } })).status, 400);
+  assert.equal((await call("PUT", `/t/${A.slug}/settings`, A.token, { inspections: { approverRoles: [] } })).status, 400);
+
+  const eng = await invite("ks2@example.com", "engineer");
+  assert.equal((await call("PUT", `/t/${A.slug}/settings`, eng, { alerts: { scheduleGapPct: 10 } })).status, 403);
+
+  const set = await call("PUT", `/t/${A.slug}/settings`, A.token, { alerts: { scheduleGapPct: 20 }, templates: { handoverDocs: ["Bản vẽ hoàn công", "Biên bản bàn giao"] } });
+  assert.equal(set.status, 200);
+  assert.equal(set.body.alerts.overrunPct, 3, "unset values keep their defaults");
+
+  // With a 20-point threshold the 25-point slip is still flagged, but no longer as high (that needs 60).
+  const s = (await call("GET", `/t/${A.slug}/projects/${pidA}/summary?today=2026-11-21`, A.token)).body;
+  assert.equal(s.alerts.find((a: any) => a.kind === "schedule").severity, "medium");
+
+  const p = await call("POST", `/t/${A.slug}/projects`, A.token, { ...project, name: "Dự án dùng mẫu riêng" });
+  assert.equal((await call("GET", `/t/${A.slug}/projects/${p.body.id}/handover`, A.token)).body.length, 2);
+
+  // The other company is untouched.
+  assert.equal((await call("GET", `/t/${B.slug}/settings`, B.token)).body.alerts.scheduleGapPct, 5);
+
+  // The change is on the audit trail with before and after, and only admins can read the trail.
+  const trail = (await call("GET", `/t/${A.slug}/audit?entity=settings`, A.token)).body;
+  assert.equal(trail[0].detail.before.alerts.scheduleGapPct, 5);
+  assert.equal(trail[0].detail.after.alerts.scheduleGapPct, 20);
+  assert.equal((await call("GET", `/t/${A.slug}/audit`, eng)).status, 403);
+  assert.equal((await call("GET", `/t/${B.slug}/audit?entity=settings`, B.token)).body.length, 0);
+});
+
+test("inspection controls: only approvers conclude, and a passed inspection is locked", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}/inspections`;
+  const eng = await invite("ks3@example.com", "engineer");
+  const sup = await invite("gs@example.com", "supervisor");
+  const id = randomUUID();
+  const insp = { title: "Nghiệm thu cột tầng 1", boqItemId: null, qty: 60, location: "Tầng 1", inspDate: "2026-12-01", status: "pending", checklist: [], minutes: "" };
+  assert.equal((await call("PUT", `${base}/${id}`, eng, insp)).status, 200);
+  // The engineer who did the work cannot sign it off.
+  const self = await call("PUT", `${base}/${id}`, eng, { ...insp, status: "passed" });
+  assert.equal(self.status, 403);
+  assert.equal(self.body.error, "not_an_approver");
+  assert.equal((await call("PUT", `${base}/${randomUUID()}`, eng, { ...insp, status: "passed" })).status, 403);
+  assert.equal((await call("PUT", `${base}/${id}`, sup, { ...insp, status: "passed" })).status, 200);
+  // Once passed, neither the engineer nor the supervisor can alter or delete it.
+  const edit = await call("PUT", `${base}/${id}`, eng, { ...insp, qty: 600, status: "passed" });
+  assert.equal(edit.body.error, "inspection_locked");
+  assert.equal((await call("PUT", `${base}/${id}`, sup, { ...insp, status: "pending" })).status, 403);
+  assert.equal((await call("DELETE", `${base}/${id}`, eng)).status, 403);
+  // An admin can reopen it, and that is audited.
+  assert.equal((await call("PUT", `${base}/${id}`, A.token, { ...insp, status: "pending" })).status, 200);
+
+  // A company may choose to let engineers approve.
+  await call("PUT", `/t/${A.slug}/settings`, A.token, { inspections: { approverRoles: ["engineer", "supervisor", "admin", "owner"] } });
+  assert.equal((await call("PUT", `${base}/${id}`, eng, { ...insp, status: "passed" })).status, 200);
+});
+
+test("the risk register feeds the project summary and the company overview", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}`;
+  const risk = { category: "schedule", title: "Thiếu thợ cốp pha dịp Tết", probability: 4, impact: 5, mitigation: "Ký thêm một tổ đội dự phòng", ownerName: "Chỉ huy trưởng", status: "open", dueDate: "2026-11-10" };
+  assert.equal((await call("PUT", `${base}/risks/${randomUUID()}`, A.token, risk)).status, 200);
+  await call("PUT", `${base}/risks/${randomUUID()}`, A.token, { ...risk, title: "Giá thép tăng", category: "cost", probability: 2, impact: 3, dueDate: null });
+  assert.equal((await call("PUT", `${base}/risks/${randomUUID()}`, A.token, { ...risk, probability: 6 })).status, 400);
+
+  const s = (await call("GET", `${base}/summary?today=2026-11-21`, A.token)).body;
+  assert.equal(s.counts.openRisks, 2);
+  assert.equal(s.counts.highRisks, 1);
+  assert.equal(s.risks[0].score, 20);
+  const alert = s.alerts.find((a: any) => a.kind === "risk");
+  assert.equal(alert.severity, "high");
+  assert.match(alert.detail, /quá hạn/);
+
+  const overview = (await call("GET", `/t/${A.slug}/overview?today=2026-11-21`, A.token)).body;
+  const row = overview.find((p: any) => p.id === pidA);
+  assert.equal(row.topRisk.title, "Thiếu thợ cốp pha dịp Tết");
+  assert.ok(row.highAlerts >= 1);
+});

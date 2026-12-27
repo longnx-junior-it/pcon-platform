@@ -2,7 +2,8 @@ import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { z, ZodError } from "zod";
 import { createSession, hashPassword, hashToken, newToken, userForToken, verifyPassword, type SessionUser } from "./auth.js";
 import { withOwner, withTenant, type Db, type Tx } from "./db.js";
-import { bodySchema, DEFAULT_HANDOVER, RESOURCES, selectList, workSchema, type Resource } from "./resources.js";
+import { bodySchema, RESOURCES, selectList, workSchema, type Resource } from "./resources.js";
+import { loadSettings, settingsSchema } from "./settings.js";
 import { projectSummary } from "./summary.js";
 
 class HttpError extends Error {
@@ -104,8 +105,27 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
     return pid;
   }
 
-  const audit = (tx: Tx, action: string, entity: string, id: string | null) =>
-    tx.query("insert into audit_log (tenant_id, user_id, action, entity, entity_id) values (app_tenant(), app_user(), $1, $2, $3)", [action, entity, id]);
+  const audit = (tx: Tx, action: string, entity: string, id: string | null, detail: unknown = null) =>
+    tx.query("insert into audit_log (tenant_id, user_id, action, entity, entity_id, detail) values (app_tenant(), app_user(), $1, $2, $3, $4)", [
+      action,
+      entity,
+      id,
+      detail === null ? null : JSON.stringify(detail),
+    ]);
+
+  /**
+   * Controls on inspections that no company setting can remove: only an
+   * approver role may conclude one, and a passed inspection, which payment
+   * quantities rest on, can only be changed or deleted by an admin.
+   */
+  async function guardInspection(tx: Tx, c: Ctx, id: string, nextStatus: string | null) {
+    const prev = (await tx.query<{ status: string }>("select status from inspections where id = $1 and deleted_at is null", [id])).rows[0]?.status ?? "pending";
+    if (prev === "passed" && RANK[c.role] < ADMIN) throw new HttpError(403, "inspection_locked");
+    if (nextStatus !== null && nextStatus !== prev && nextStatus !== "pending") {
+      const cfg = await loadSettings(tx);
+      if (!(cfg.inspections.approverRoles as string[]).includes(c.role)) throw new HttpError(403, "not_an_approver");
+    }
+  }
 
   const myTenants = async (userId: string) =>
     (
@@ -223,6 +243,44 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
     return reply.status(204).send();
   });
 
+  // ---------- Company settings and audit trail ----------
+  app.get("/t/:slug/settings", async (req) => {
+    const c = await tenantCtx(req, READ);
+    return inTenant(c, loadSettings);
+  });
+
+  app.put("/t/:slug/settings", async (req) => {
+    const c = await tenantCtx(req, ADMIN);
+    const next = settingsSchema.parse(req.body);
+    return inTenant(c, async (tx) => {
+      const before = await loadSettings(tx);
+      await tx.query(
+        `insert into tenant_settings (tenant_id, settings, updated_by) values (app_tenant(), $1, app_user())
+         on conflict (tenant_id) do update set settings = excluded.settings, updated_by = excluded.updated_by, updated_at = now()`,
+        [JSON.stringify(next)],
+      );
+      await audit(tx, "update", "settings", null, { before, after: next });
+      return next;
+    });
+  });
+
+  app.get("/t/:slug/audit", async (req) => {
+    const c = await tenantCtx(req, ADMIN);
+    const q = z.object({ limit: z.coerce.number().int().min(1).max(500).default(100), entity: z.string().max(40).optional() }).parse(req.query);
+    return inTenant(
+      c,
+      async (tx) =>
+        (
+          await tx.query(
+            `select a.id, a.at, a.action, a.entity, a.entity_id as "entityId", a.detail, u.full_name as "userName"
+             from audit_log a left join users u on u.id = a.user_id
+             where ($2::text is null or a.entity = $2) order by a.id desc limit $1`,
+            [q.limit, q.entity ?? null],
+          )
+        ).rows,
+    );
+  });
+
   // ---------- Projects ----------
   app.get("/t/:slug/projects", async (req) => {
     const c = await tenantCtx(req, READ);
@@ -239,7 +297,8 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
         [b.name, b.location, b.investor, b.contractor, b.startDate, b.endDate, b.legalBasis],
       );
       const id = r.rows[0]!.id;
-      await tx.query("insert into handover_docs (tenant_id, project_id, name) select app_tenant(), $1, unnest($2::text[])", [id, DEFAULT_HANDOVER]);
+      const cfg = await loadSettings(tx);
+      await tx.query("insert into handover_docs (tenant_id, project_id, name) select app_tenant(), $1, unnest($2::text[])", [id, cfg.templates.handoverDocs]);
       await audit(tx, "create", "project", id);
       return r.rows[0];
     });
@@ -282,7 +341,7 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
   app.get("/t/:slug/projects/:pid/summary", async (req) => {
     const c = await tenantCtx(req, READ);
     const q = z.object({ today: date.optional() }).parse(req.query);
-    return inTenant(c, async (tx) => projectSummary(tx, await requireProject(tx, req), q.today ?? new Date().toISOString().slice(0, 10)));
+    return inTenant(c, async (tx) => projectSummary(tx, await requireProject(tx, req), q.today ?? new Date().toISOString().slice(0, 10), (await loadSettings(tx)).alerts));
   });
 
   /** Company-wide view: every project with its progress and alert count. */
@@ -292,10 +351,11 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
     const today = q.today ?? new Date().toISOString().slice(0, 10);
     return inTenant(c, async (tx) => {
       const projects = (await tx.query<{ id: string; name: string; endDate: string }>(`select id, name, end_date as "endDate" from projects order by name`)).rows;
+      const cfg = (await loadSettings(tx)).alerts;
       const out = [];
       for (const p of projects) {
-        const s = await projectSummary(tx, p.id, today);
-        out.push({ ...p, progress: s.progress, money: s.money, counts: s.counts, alerts: s.alerts.length });
+        const s = await projectSummary(tx, p.id, today, cfg);
+        out.push({ ...p, progress: s.progress, money: s.money, counts: s.counts, alerts: s.alerts.length, highAlerts: s.alerts.filter((a) => a.severity === "high").length, topRisk: s.risks[0] ?? null });
       }
       return out;
     });
@@ -339,6 +399,7 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
       const body = schema.parse(req.body) as Record<string, unknown>;
       return inTenant(c, async (tx) => {
         const pid = await requireProject(tx, req);
+        if (name === "inspections") await guardInspection(tx, c, id, String(body.status));
         const values = Object.entries(r.fields).map(([k, f]) => (f.json ? JSON.stringify(body[k]) : body[k]));
         const res = await tx.query(
           `insert into ${r.table} (id, tenant_id, project_id, ${cols.join(", ")})
@@ -365,6 +426,7 @@ export function buildApp(db: Db, opts: { logger?: boolean } = {}): FastifyInstan
       const { id } = z.object({ id: uuid }).parse(req.params);
       await inTenant(c, async (tx) => {
         const pid = await requireProject(tx, req);
+        if (name === "inspections") await guardInspection(tx, c, id, null);
         const res = await tx.query(`update ${r.table} set deleted_at = now(), updated_at = now() where id = $1 and project_id = $2 and deleted_at is null`, [id, pid]);
         if (!res.rowCount) throw new HttpError(404, "not_found");
         await audit(tx, "delete", name, id);

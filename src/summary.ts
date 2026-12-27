@@ -1,4 +1,5 @@
 import type { Tx } from "./db.js";
+import type { Settings } from "./settings.js";
 
 const DAY = 86_400_000;
 const dayNum = (iso: string) => Math.round(Date.parse(iso + "T00:00:00Z") / DAY);
@@ -11,7 +12,7 @@ export type Alert = { severity: "high" | "medium" | "low"; kind: string; title: 
  * Progress, forecast, money and alerts for one project, derived from site
  * logs and inspections. Runs inside a tenant transaction.
  */
-export async function projectSummary(tx: Tx, projectId: string, today: string) {
+export async function projectSummary(tx: Tx, projectId: string, today: string, cfg: Settings["alerts"]) {
   const boq = (
     await tx.query<{ id: string; code: string; name: string; unit: string; design: number; price: number; done: number; accepted: number }>(
       `select b.id, b.code, b.name, b.unit, b.design_qty as design, b.unit_price as price,
@@ -53,9 +54,9 @@ export async function projectSummary(tx: Tx, projectId: string, today: string) {
       forecastEnd = addDays(today, Math.ceil((b.design - b.done) / rate));
       lateDays = Math.max(0, dayNum(forecastEnd) - dayNum(t.end));
     }
-    if (plan - act > 0.05 && elapsed > 0) {
+    if (plan - act > cfg.scheduleGapPct / 100 && elapsed > 0) {
       alerts.push({
-        severity: plan - act > 0.15 ? "high" : "medium",
+        severity: plan - act > (cfg.scheduleGapPct * 3) / 100 ? "high" : "medium",
         kind: "schedule",
         title: `${t.name} chậm ${Math.round((plan - act) * 100)} điểm phần trăm so với kế hoạch`,
         detail: lateDays > 0 ? `Theo năng suất thực tế, dự kiến xong ${forecastEnd}, trễ ${lateDays} ngày.` : "Cần cập nhật khối lượng hoặc bổ sung nguồn lực.",
@@ -71,7 +72,7 @@ export async function projectSummary(tx: Tx, projectId: string, today: string) {
     contractValue += b.design * b.price;
     doneValue += Math.min(b.done, b.design) * b.price;
     acceptedValue += b.accepted * b.price;
-    if (b.design > 0 && b.done > b.design * 1.03) {
+    if (b.design > 0 && b.done > b.design * (1 + cfg.overrunPct / 100)) {
       alerts.push({
         severity: "medium",
         kind: "overrun",
@@ -98,7 +99,20 @@ export async function projectSummary(tx: Tx, projectId: string, today: string) {
   ).rows;
   for (const i of waiting) {
     const days = dayNum(today) - dayNum(i.insp_date);
-    if (days >= 2) alerts.push({ severity: "medium", kind: "inspection", title: `${i.title} đã chờ ${days} ngày`, detail: "Công việc sau bị giữ lại cho đến khi nghiệm thu." });
+    if (days >= cfg.inspectionWaitDays) alerts.push({ severity: "medium", kind: "inspection", title: `${i.title} đã chờ ${days} ngày`, detail: "Công việc sau bị giữ lại cho đến khi nghiệm thu." });
+  }
+  const risks = (
+    await tx.query<{ id: string; title: string; category: string; probability: number; impact: number; status: string; dueDate: string | null; ownerName: string }>(
+      `select id, title, category, probability, impact, status, due_date as "dueDate", owner_name as "ownerName"
+       from risks where project_id = $1 and status <> 'closed' and deleted_at is null order by probability * impact desc, title`,
+      [projectId],
+    )
+  ).rows.map((r) => ({ ...r, score: r.probability * r.impact }));
+  for (const r of risks) {
+    if (r.score >= cfg.highRiskScore) {
+      const overdue = r.dueDate !== null && r.dueDate < today;
+      alerts.push({ severity: "high", kind: "risk", title: `Rủi ro mức cao: ${r.title}`, detail: overdue ? `Điểm ${r.score}, biện pháp đã quá hạn ${r.dueDate}.` : `Điểm ${r.score} trên 25.` });
+    }
   }
   const rank = { high: 0, medium: 1, low: 2 };
   alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
@@ -107,7 +121,8 @@ export async function projectSummary(tx: Tx, projectId: string, today: string) {
     today,
     progress: { actual: weight ? actual / weight : 0, planned: weight ? planned / weight : 0 },
     money: { contractValue, doneValue, acceptedValue, unbilledValue: Math.max(0, doneValue - acceptedValue) },
-    counts: { openIssues: openIssues.length, pendingInspections: waiting.length },
+    counts: { openIssues: openIssues.length, pendingInspections: waiting.length, openRisks: risks.length, highRisks: risks.filter((r) => r.score >= cfg.highRiskScore).length },
+    risks: risks.slice(0, 10),
     boq: boq.map((b) => ({ id: b.id, code: b.code, name: b.name, unit: b.unit, designQty: b.design, doneQty: b.done, acceptedQty: b.accepted })),
     tasks: taskRows,
     alerts,
