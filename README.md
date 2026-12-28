@@ -25,6 +25,10 @@ Những điều không công ty nào tắt được:
 
 Mỗi dự án có sổ rủi ro (`risks`: xác suất và tác động từ 1 đến 5, biện pháp, người phụ trách, hạn). Rủi ro mức cao tự vào cảnh báo của dự án và tổng quan công ty.
 
+## Nhân công
+
+Mỗi dự án có danh sách tổ đội và nhà thầu phụ (`crews`: tên, loại, công ty, nghề, đơn giá ngày công) và bảng chấm công theo ngày (`labor`: ngày, tổ đội, hạng mục khối lượng, số người, số công, đơn giá). Đơn giá được chép vào từng dòng chấm công để đổi giá về sau không làm sai chi phí cũ. `summary` trả về tổng số công và chi phí theo tổ đội, và với từng hạng mục: số công, khối lượng trên một công, chi phí nhân công trên một đơn vị.
+
 ## Chạy trên máy
 
 Cần Node 22 và Docker.
@@ -66,7 +70,7 @@ Mọi yêu cầu trừ đăng ký và đăng nhập cần header `Authorization:
 | `GET /t/:slug/projects/:pid/changes?since=` | Mọi thay đổi từ một thời điểm, gồm cả bản ghi đã xoá |
 | `GET /t/:slug/projects/:pid/:loại`, `PUT, DELETE .../:loại/:id` | Bản ghi của dự án |
 
-`:loại` là một trong `boq`, `tasks`, `logs`, `inspections`, `issues`, `rfis`, `risks`, `handover`. Định nghĩa trường nằm ở `src/resources.ts`.
+`:loại` là một trong `boq`, `tasks`, `logs`, `inspections`, `issues`, `rfis`, `risks`, `crews`, `labor`, `handover`. Định nghĩa trường nằm ở `src/resources.ts`.
 
 `PUT` nhận `id` do phía client sinh (UUID) và là thao tác ghi đè an toàn khi gửi lại. Cùng với `changes`, đây là nền cho ứng dụng hiện trường chạy offline: lưu trên máy, gửi lại khi có mạng, rồi kéo thay đổi về.
 

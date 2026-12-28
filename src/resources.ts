@@ -99,6 +99,30 @@ export const RESOURCES: Record<string, Resource> = {
       dueDate: f("due_date", date.nullable()),
     },
   },
+  crews: {
+    table: "crews",
+    fields: {
+      name: f("name", text(200).min(1)),
+      kind: f("kind", z.enum(["own", "subcontractor"])),
+      company: f("company", text(200)),
+      trade: f("trade", text(100)),
+      dayRate: f("day_rate", qty),
+    },
+  },
+  // One row per crew per day per work item. `dayRate` is copied onto the row so
+  // that changing a crew's rate later does not rewrite past labour cost.
+  labor: {
+    table: "labor_entries",
+    fields: {
+      workDate: f("work_date", date),
+      crewId: f("crew_id", z.uuid()),
+      boqItemId: f("boq_item_id", z.uuid().nullable()),
+      headcount: f("headcount", z.number().int().min(0).max(100000)),
+      manDays: f("man_days", qty.max(100000)),
+      dayRate: f("day_rate", qty),
+      note: f("note", text(1000)),
+    },
+  },
   handover: {
     table: "handover_docs",
     fields: {

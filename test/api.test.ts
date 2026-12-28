@@ -182,6 +182,40 @@ test("site logs drive quantities, progress, forecast and alerts", async () => {
   assert.equal(overview[0].progress.actual, 0.25);
 });
 
+test("labour entries give man-days, cost and productivity per work item", async () => {
+  const base = `/t/${A.slug}/projects/${pidA}`;
+  const slab = (await call("GET", `${base}/boq`, A.token)).body.find((b: any) => b.code === "BT-S").id;
+  const own = randomUUID();
+  const sub = randomUUID();
+  assert.equal((await call("PUT", `${base}/crews/${own}`, A.token, { name: "Tổ bê tông 1", kind: "own", company: "", trade: "Bê tông", dayRate: 400000 })).status, 200);
+  assert.equal((await call("PUT", `${base}/crews/${sub}`, A.token, { name: "Thầu phụ cốp pha", kind: "subcontractor", company: "Công ty Minh Phát", trade: "Cốp pha", dayRate: 450000 })).status, 200);
+  const e1 = randomUUID();
+  const entry = { workDate: "2026-11-20", crewId: own, boqItemId: slab, headcount: 25, manDays: 25, dayRate: 400000, note: "" };
+  assert.equal((await call("PUT", `${base}/labor/${e1}`, A.token, entry)).status, 200);
+  // A retried PUT must not count the same day twice.
+  assert.equal((await call("PUT", `${base}/labor/${e1}`, A.token, entry)).status, 200);
+  assert.equal((await call("PUT", `${base}/labor/${randomUUID()}`, A.token, { workDate: "2026-11-20", crewId: sub, boqItemId: slab, headcount: 15, manDays: 15, dayRate: 450000, note: "Tăng ca nửa buổi tính riêng" })).status, 200);
+  assert.equal((await call("PUT", `${base}/labor/${randomUUID()}`, A.token, { workDate: "2026-11-20", crewId: sub, boqItemId: null, headcount: 4, manDays: 2, dayRate: 450000, note: "Dọn mặt bằng" })).status, 200);
+  // A crew that does not exist, and another company's crew, are both rejected.
+  assert.equal((await call("PUT", `${base}/labor/${randomUUID()}`, A.token, { ...entry, crewId: randomUUID() })).status, 400);
+  const pidB = (await call("GET", `/t/${B.slug}/projects`, B.token)).body[0].id;
+  const bCrew = randomUUID();
+  assert.equal((await call("PUT", `/t/${B.slug}/projects/${pidB}/crews/${bCrew}`, B.token, { name: "Tổ của B", kind: "own", company: "", trade: "", dayRate: 1 })).status, 200);
+  assert.equal((await call("PUT", `${base}/labor/${randomUUID()}`, A.token, { ...entry, crewId: bCrew })).status, 400);
+  assert.equal((await call("GET", `/t/${B.slug}/projects/${pidB}/labor`, B.token)).body.length, 0);
+  assert.equal((await call("PUT", `${base}/labor/${randomUUID()}`, A.token, { ...entry, manDays: -1 })).status, 400);
+
+  const s = (await call("GET", `${base}/summary?today=2026-11-21`, A.token)).body;
+  assert.equal(s.labor.manDays, 42);
+  assert.equal(s.labor.cost, 25 * 400000 + 17 * 450000);
+  assert.deepEqual(s.labor.crews.map((c: any) => [c.name, c.manDays]), [["Tổ bê tông 1", 25], ["Thầu phụ cốp pha", 17]]);
+  const item = s.boq.find((b: any) => b.code === "BT-S");
+  assert.equal(item.laborManDays, 40);
+  // 200 m³ done with 40 man-days: 5 m³ per man-day, 83,750 đồng of labour per m³.
+  assert.equal(item.qtyPerManDay, 5);
+  assert.equal(item.laborCostPerUnit, (25 * 400000 + 15 * 450000) / 200);
+});
+
 test("the change feed returns edits and deletions since a point in time", async () => {
   const base = `/t/${A.slug}/projects/${pidA}`;
   const first = (await call("GET", `${base}/changes`, A.token)).body;

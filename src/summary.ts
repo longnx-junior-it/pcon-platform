@@ -114,6 +114,26 @@ export async function projectSummary(tx: Tx, projectId: string, today: string, c
       alerts.push({ severity: "high", kind: "risk", title: `Rủi ro mức cao: ${r.title}`, detail: overdue ? `Điểm ${r.score}, biện pháp đã quá hạn ${r.dueDate}.` : `Điểm ${r.score} trên 25.` });
     }
   }
+  const crews = (
+    await tx.query<{ crewId: string; name: string; kind: string; manDays: number; cost: number }>(
+      `select c.id as "crewId", c.name, c.kind, coalesce(sum(e.man_days), 0) as "manDays", coalesce(sum(e.man_days * e.day_rate), 0) as cost
+       from crews c join labor_entries e on e.crew_id = c.id and e.deleted_at is null
+       where c.project_id = $1 group by c.id, c.name, c.kind order by cost desc, c.name`,
+      [projectId],
+    )
+  ).rows;
+  const laborByBoq = new Map(
+    (
+      await tx.query<{ boq: string; manDays: number; cost: number }>(
+        `select boq_item_id as boq, sum(man_days) as "manDays", sum(man_days * day_rate) as cost
+         from labor_entries where project_id = $1 and boq_item_id is not null and deleted_at is null group by boq_item_id`,
+        [projectId],
+      )
+    ).rows.map((r) => [r.boq, r]),
+  );
+  const laborManDays = crews.reduce((n, c) => n + c.manDays, 0);
+  const laborCost = crews.reduce((n, c) => n + c.cost, 0);
+
   const rank = { high: 0, medium: 1, low: 2 };
   alerts.sort((a, b) => rank[a.severity] - rank[b.severity]);
 
@@ -123,7 +143,18 @@ export async function projectSummary(tx: Tx, projectId: string, today: string, c
     money: { contractValue, doneValue, acceptedValue, unbilledValue: Math.max(0, doneValue - acceptedValue) },
     counts: { openIssues: openIssues.length, pendingInspections: waiting.length, openRisks: risks.length, highRisks: risks.filter((r) => r.score >= cfg.highRiskScore).length },
     risks: risks.slice(0, 10),
-    boq: boq.map((b) => ({ id: b.id, code: b.code, name: b.name, unit: b.unit, designQty: b.design, doneQty: b.done, acceptedQty: b.accepted })),
+    labor: { manDays: laborManDays, cost: laborCost, crews },
+    boq: boq.map((b) => {
+      const l = laborByBoq.get(b.id);
+      return {
+        id: b.id, code: b.code, name: b.name, unit: b.unit, designQty: b.design, doneQty: b.done, acceptedQty: b.accepted,
+        laborManDays: l?.manDays ?? 0,
+        laborCost: l?.cost ?? 0,
+        // Output per man-day and labour cost per unit, only when both sides were recorded.
+        qtyPerManDay: l && l.manDays > 0 && b.done > 0 ? b.done / l.manDays : null,
+        laborCostPerUnit: l && b.done > 0 ? l.cost / b.done : null,
+      };
+    }),
     tasks: taskRows,
     alerts,
   };
